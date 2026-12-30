@@ -59,13 +59,17 @@ jobs:
             exit 0
           fi
 
-          # 提前触发就等到北京时间 07:50，避免太早到
-          TARGET=$(TZ=Asia/Shanghai date -d "today 07:50" +%s)
-          NOW=$(date +%s)
-          if [ "$NOW" -lt "$TARGET" ]; then
-            WAIT=$((TARGET - NOW))
-            echo "提前触发，等待 ${WAIT}s 至北京时间 07:50"
-            sleep "$WAIT"
+          # 提前触发就等到北京时间 07:50，避免太早到（force 测试模式跳过）
+          if [ "$FORCE" != "true" ]; then
+            TARGET=$(TZ=Asia/Shanghai date -d "today 07:50" +%s)
+            NOW=$(date +%s)
+            if [ "$NOW" -lt "$TARGET" ]; then
+              WAIT=$((TARGET - NOW))
+              echo "提前触发，等待 ${WAIT}s 至北京时间 07:50"
+              sleep "$WAIT"
+            fi
+          else
+            echo "force=true 测试模式：跳过等待与发送锁"
           fi
 
           # 等待后再次检查，防止并发竞争
