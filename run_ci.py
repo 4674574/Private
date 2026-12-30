@@ -75,10 +75,28 @@ def build_config() -> dict:
             "sender_name": "每日新闻",
         },
         "news": {
-            "max_items_per_section": 8,
-            "sources": ["baidu", "thepaper", "chinanews", "thepaper_world"],
+            "max_items_per_section": 10,
+            "daily_limit": 10,
+            "per_source_limit": 20,
+            "recent_days": 2,
             "timeout": 15,
             "retry": 2,
+            "sources": [
+                # 本地（有则优先，不占固定名额）
+                "hh_rednet", "hy_rednet", "0745news",
+                # AI / 科技
+                "qbitai",
+                # 经济 / 财经
+                "21jingji", "nbd", "jiemian", "bjnews",
+                # 政策 / 就业 / 宏观
+                "gov", "ndrc", "cac", "miit",
+                # 综合兜底
+                "thepaper", "chinanews", "thepaper_world",
+                # 英文（保留英文标题，中文速览与详解）
+                "chinadaily",
+                # 热搜（降配额，排除明星八卦）
+                "baidu",
+            ],
         },
         "output": {
             "save_json": True,

@@ -6,47 +6,45 @@ email_template.py — HTML 邮件模板生成（详解版）
 把抓取到的新闻渲染成一份兼容主流邮箱客户端（QQ邮箱 / 网易 / Gmail / Outlook）
 的 HTML 邮件。全部使用内联样式 + 表格布局，不使用外部 CSS 与 JavaScript。
 
-内容格式：每天 20 条，每条含三段详解（发生了什么 / 为什么重要 / 小知识）+ 生词
+内容格式：每天 8-10 条，每条一句话速览 + 150-250 字说明（含事实与犀利点评）
+          AI 失败时保留原文摘录；英文新闻保留英文标题、中文讲解
 """
 
 from __future__ import annotations
 
 import html
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from news_detail import DETAIL, FALLBACK  # noqa: E402
 from news_digest import brief_title, find_digest  # noqa: E402
 
-# 板块配色与图标：数据源 key -> (显示名, 副标题, 主色, emoji)
+# 展示分组配色与图标：分组 -> (显示名, 副标题, 主色, emoji)
 SECTION_STYLE: Dict[str, tuple] = {
-    "baidu":          ("热搜榜",   "大家都在看",   "#E8443A", "🔥"),
-    "thepaper":       ("时政要闻", "国家大事",     "#C62828", "📰"),
-    "chinanews":      ("综合资讯", "身边的新鲜事", "#1565C0", "📡"),
-    "thepaper_world": ("国际视野", "国外发生了啥", "#2E7D32", "🌍"),
-    "default":        ("更多资讯", "", "#546E7A", "📌"),
+    "ai":      ("AI 与科技",   "模型、算力与产业",   "#6A1B9A", "🤖"),
+    "economy": ("经济与财经",  "钱、产业与生意",     "#1565C0", "💹"),
+    "policy":  ("政策与就业",  "影响饭碗与钱包",     "#C62828", "📰"),
+    "local":   ("本地 · 怀化/衡阳", "身边的人和事",   "#00838F", "📍"),
+    "english": ("英文视角",    "保留英文原标题",     "#2E7D32", "🌐"),
+    "hot":     ("热搜速览",    "已过滤娱乐八卦",     "#E8443A", "🔥"),
+    "default": ("更多资讯",    "",                   "#546E7A", "📌"),
 }
 
-# 每天条数与板块分配（合计 20）
+# 每组上限（合计 10，宁缺毋滥，不硬凑）
 SECTION_QUOTA: Dict[str, int] = {
-    "baidu": 6,
-    "thepaper": 5,
-    "chinanews": 5,
-    "thepaper_world": 4,
+    "ai": 2,
+    "economy": 3,
+    "policy": 2,
+    "local": 2,
+    "english": 1,
+    "hot": 1,
 }
-DAILY_LIMIT = 20
+DAILY_LIMIT = 10
 
 WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-
-# 三段讲解的配色
-TAG_STYLE = {
-    "what": ("发生了什么", "#E3F2FD", "#1565C0"),
-    "why":  ("为什么重要", "#FFF3E0", "#E65100"),
-    "know": ("小知识",     "#E8F5E9", "#2E7D32"),
-}
+CN_TZ = timezone(timedelta(hours=8))
 
 
 def _esc(text: str) -> str:
@@ -71,27 +69,14 @@ def _has_content(item: Dict[str, str]) -> bool:
                 or (item.get("body") or "").strip())
 
 
-def find_detail(title: str) -> dict:
-    """按关键词匹配详解，命中多条时取关键词最长者。"""
-    best, best_len = None, -1
-    for key, val in DETAIL.items():
-        if key in title and len(key) > best_len:
-            best, best_len = val, len(key)
-    if best:
-        return best
-    return {"what": FALLBACK["what"], "why": FALLBACK["why"],
-            "know": FALLBACK["know"], "words": FALLBACK["words"]}
-
-
 def _render_card(idx: int, item: Dict[str, str], color: str,
                  section_key: str = "") -> str:
-    """渲染单条新闻卡片（含一句话要点 + 三段详解）。"""
+    """渲染单条新闻卡片（一句话要点 + AI 说明或原文摘录）。英文标题保留原样。"""
     title = _esc(item.get("title", ""))
     url = _esc(item.get("url", ""))
     source = _esc(item.get("source", ""))
     time_text = _esc(item.get("time", ""))
 
-    d = find_detail(item.get("title", ""))
     # 优先用 AI 生成的一句话；没有才回落到内置要点库
     digest = (item.get("ai_one_line") or "").strip() \
         or find_digest(item.get("title", ""), section_key)
@@ -138,39 +123,22 @@ def _render_card(idx: int, item: Dict[str, str], color: str,
         )
         blocks_html = (
             '<div style="margin-bottom:11px;font-size:11px;font-weight:700;'
-            'color:#8b93a5;letter-spacing:.5px;">📄 新闻原文</div>'
+            'color:#8b93a5;letter-spacing:.5px;">📄 新闻原文摘录</div>'
             + paras
+            + '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed #E3E9F0;'
+            'font-size:12.5px;line-height:1.8;color:#8b93a5;">'
+            f'原文出处：{_esc(source)}　'
+            f'<a href="{url}" target="_blank" style="color:#3949AB;text-decoration:none;">'
+            '阅读完整报道 →</a></div>'
         )
     else:
         blocks_html = (
-            '<div style="margin-bottom:11px;font-size:11px;font-weight:700;'
-            'color:#8b93a5;letter-spacing:.5px;">📖 新闻说明</div>'
-            f'<p style="margin:0 0 8px 0;font-size:13.5px;line-height:1.85;color:#2b3140;">'
-            f'{_esc(d["what"])}</p>'
+            '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed #E3E9F0;'
+            'font-size:12.5px;line-height:1.8;color:#8b93a5;">'
+            f'原文出处：{_esc(source)}　'
+            f'<a href="{url}" target="_blank" style="color:#3949AB;text-decoration:none;">'
+            '阅读完整报道 →</a></div>'
         )
-
-    # 生词行
-    words = d.get("words") or []
-    if words:
-        chips = "".join(
-            f'<span style="display:inline-block;margin:0 6px 6px 0;padding:3px 10px;'
-            f'background:#EEF2FA;color:#2E3A78;border-radius:12px;font-size:11.5px;'
-            f'font-family:-apple-system,\'Segoe UI\',\'PingFang SC\',Arial,sans-serif;">'
-            f'<b>{_esc(term)}</b>：{_esc(desc)}</span>'
-            for term, desc in words
-        )
-        words_html = f'''
-              <tr>
-                <td style="padding:2px 0 0 0;">
-                  <div style="font-size:11px;color:#8b93a5;font-weight:700;
-                              margin-bottom:6px;font-family:-apple-system,'Segoe UI','PingFang SC',Arial,sans-serif;">
-                    💡 生词解释
-                  </div>
-                  <div>{chips}</div>
-                </td>
-              </tr>'''
-    else:
-        words_html = ""
 
     meta = " · ".join(p for p in (source, time_text) if p)
 
@@ -218,7 +186,6 @@ def _render_card(idx: int, item: Dict[str, str], color: str,
               <!-- 新闻原文 -->
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                 {blocks_html}
-                {words_html}
               </table>
 
               <!-- 来源 -->
@@ -284,9 +251,9 @@ def build_email_html(
     max_items_per_section: int = 0,
 ) -> str:
     """
-    生成完整邮件 HTML（详解版：每天 20 条，每条三段讲解）。
+    生成完整邮件 HTML（每天 8-10 条：一句话速览 + AI 说明或原文摘录）。
     """
-    today = datetime.now()
+    today = datetime.now(CN_TZ)
     date_cn = f"{today.year}年{today.month}月{today.day}日"
     weekday = WEEKDAYS[today.weekday()]
 
@@ -412,7 +379,7 @@ def build_email_text(
     max_items_per_section: int = 0,
 ) -> str:
     """生成纯文本版本（供不支持 HTML 的邮箱客户端使用）。"""
-    today = datetime.now()
+    today = datetime.now(CN_TZ)
     lines = [
         "每日新闻",
         f"{today.year}年{today.month}月{today.day}日",
@@ -441,7 +408,6 @@ def build_email_text(
         lines.append(f"{icon} {name}（{sub}）")
         lines.append("-" * 56)
         for idx, item in enumerate(items, 1):
-            d = find_detail(item.get("title", ""))
             lines.append(f"{idx}. {item.get('title', '')}")
 
             ai_explain = (item.get("ai_explain") or "").strip()
@@ -455,12 +421,10 @@ def build_email_text(
                 if body:
                     lines.append(f"   原文出处：{item.get('source', '')}")
             elif body:
-                lines.append("   【新闻原文】")
+                lines.append("   【新闻原文摘录】")
                 for p in body.split("\n"):
                     if p.strip():
                         lines.append(f"     {p}")
-            else:
-                lines.append(f"   【新闻说明】{d['what']}")
 
             lines.append(f"   链接：{item.get('url', '')}")
             lines.append("")
@@ -473,14 +437,16 @@ def build_email_text(
 if __name__ == "__main__":
     import logging
 
-    from news_fetcher import deduplicate, deduplicate_across_sections, fetch_all
+    from news_sources import (
+        deduplicate_sections, fetch_all_concurrent, load_recent_titles,
+        select_candidates,
+    )
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    raw = fetch_all(per_source_limit=20)
-    data = {k: deduplicate(v) for k, v in raw.items()}
-    data = deduplicate_across_sections(data)
-
+    raw = fetch_all_concurrent()
+    data = select_candidates(deduplicate_sections(raw),
+                             recent_titles=load_recent_titles(Path("./data")))
     html_out = build_email_html(data)
     Path("preview.html").write_text(html_out, encoding="utf-8")
-    total = sum(min(len(v), SECTION_QUOTA.get(k, 5)) for k, v in data.items())
-    print(f"\n预览已生成: preview.html（{total} 条，含三段详解）")
+    total = sum(len(v) for v in data.values())
+    print(f"\n预览已生成: preview.html（{total} 条）")

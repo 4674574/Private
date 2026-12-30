@@ -23,7 +23,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -34,14 +34,17 @@ except ImportError:
 
 from email_template import build_email_html, build_email_text
 from mailer import MailSendError, detect_smtp_config, send_mail
-from news_fetcher import (  # noqa: E402
-    deduplicate,
-    deduplicate_across_sections,
-    fetch_all,
+from news_sources import (  # noqa: E402
+    DAILY_LIMIT,
+    deduplicate_sections,
+    fetch_all_concurrent,
+    fetch_bodies_concurrent,
+    load_recent_titles,
+    select_candidates,
 )
-from news_body import fetch_bodies  # noqa: E402
 
 BASE_DIR = Path(__file__).resolve().parent
+CN_TZ = timezone(timedelta(hours=8))  # GitHub Actions runner 是 UTC，邮件日期统一按北京时间
 CONFIG_PATH = BASE_DIR / "config.yaml"
 CONFIG_EXAMPLE_PATH = BASE_DIR / "config.example.yaml"
 
@@ -136,59 +139,56 @@ def load_config(path: Path = CONFIG_PATH, require_email: bool = True) -> dict:
 #  核心流程
 # ============================================================
 def collect_news(config: dict) -> dict:
-    """抓取全部新闻并按数据源分组。"""
+    """抓取、筛选、去重、抓正文并生成 AI 说明，返回按展示分组的新闻。"""
     news_cfg = config.get("news", {})
-    sources = news_cfg.get("sources") or ["baidu", "thepaper", "chinanews"]
-    per_section = int(news_cfg.get("max_items_per_section", 8))
+    sources = news_cfg.get("sources") or [
+        "hh_rednet", "hy_rednet", "0745news",
+        "qbitai", "21jingji", "nbd", "jiemian", "bjnews",
+        "gov", "ndrc", "cac", "miit",
+        "thepaper", "chinanews", "thepaper_world", "chinadaily", "baidu",
+    ]
 
-    logger.info("开始抓取新闻（数据源: %s）...", ", ".join(sources))
-    raw = fetch_all(
+    logger.info("开始并发抓取新闻（%d 个数据源）...", len(sources))
+    raw = fetch_all_concurrent(
         sources=sources,
         timeout=int(news_cfg.get("timeout", 15)),
         retry=int(news_cfg.get("retry", 2)),
-        per_source_limit=max(per_section * 4, 30),
+        per_source_limit=int(news_cfg.get("per_source_limit", 20)),
     )
 
-    # 每个板块内部去重
-    sections = {key: deduplicate(items) for key, items in raw.items()}
-    # 全局去重：同一条新闻只保留优先级最高的板块
-    sections = deduplicate_across_sections(sections)
+    sections = deduplicate_sections(raw)
     total = sum(len(v) for v in sections.values())
     logger.info("抓取完成，共 %d 条（去重后）", total)
-
     if total == 0:
         logger.warning("未抓取到任何新闻，请检查网络连接")
-        return sections
+        return {}
 
-    # 抓取正文原文。搜索页类链接（如百度热搜）直接抓不到，
-    # news_body 会按标题反查一篇报道再抓。
+    # 跨天去重 + 关键词筛选 + 关注词加权 → 先选出 8-10 条，再抓正文
+    data_dir = Path(config.get("output", {}).get("json_dir", "./data"))
+    if not data_dir.is_absolute():
+        data_dir = BASE_DIR / data_dir
+    recent = load_recent_titles(data_dir, days=int(news_cfg.get("recent_days", 2)))
+    limit = int(news_cfg.get("daily_limit", DAILY_LIMIT))
+    picked = select_candidates(sections, recent_titles=recent, limit=limit)
+    flat = [it for items in picked.values() for it in items]
+    logger.info("筛选后候选 %d 条（排除词 / 跨天去重 / 关注词加权）", len(flat))
+    if not flat:
+        return {}
+
     detail_cfg = config.get("detail", {}) or {}
-    want_quota = detail_cfg.get("quota") or {"baidu": 6, "thepaper": 5,
-                                             "chinanews": 5, "thepaper_world": 4}
-    # 多取几条备选，用来补足「抓不到原文」的空缺
-    spare = int(detail_cfg.get("spare", 6))
-    retry_search = bool(detail_cfg.get("retry_search", True))
+    got = fetch_bodies_concurrent(
+        flat,
+        retry_search=bool(detail_cfg.get("retry_search", True)),
+    )
+    logger.info("  原文抓取完成：%d/%d 条成功", got, len(flat))
 
-    ok_total = 0
-    pick_total = 0
-    for key, items in sections.items():
-        quota = int(want_quota.get(key, per_section))
-        pool = items[:quota + spare]
-        got = fetch_bodies(pool, key, retry_search=retry_search)
-        pick_total += len(pool)
-        ok_total += got
-    logger.info("  原文抓取完成：%d/%d 条成功", ok_total, pick_total)
-
-    # 只留下「有正文」的条目：没内容的新闻不往邮件里放
-    keep_empty = bool(detail_cfg.get("keep_without_body", False))
-    if not keep_empty:
-        for key in list(sections.keys()):
-            sections[key] = [it for it in sections[key] if it.get("body")]
-    for key in list(sections.keys()):
-        quota = int(want_quota.get(key, per_section))
-        sections[key] = sections[key][:quota]
-    kept = sum(len(v) for v in sections.values())
+    if not bool(detail_cfg.get("keep_without_body", False)):
+        picked = {k: [it for it in v if it.get("body")] for k, v in picked.items()}
+        picked = {k: v for k, v in picked.items() if v}
+    kept = sum(len(v) for v in picked.values())
     logger.info("  最终保留 %d 条（无正文的已剔除）", kept)
+    if not kept:
+        return {}
 
     # AI 生成「一句话 + 完整说明」
     from ai_brief import AIConfig, enrich_items  # noqa: E402
@@ -197,7 +197,7 @@ def collect_news(config: dict) -> dict:
     if ai_cfg.enabled:
         logger.info("正在用 AI 生成说明（%s / %s）...", ai_cfg.provider, ai_cfg.model)
         n = 0
-        for key, items in sections.items():
+        for key, items in picked.items():
             stat = enrich_items(items, key, ai_cfg)
             n += len(items)
             logger.info("  %s: 成功 %d / 跳过 %d / 失败 %d",
@@ -206,7 +206,7 @@ def collect_news(config: dict) -> dict:
     else:
         logger.info("未配置 AI 密钥，本次不生成 AI 说明（沿用原文）")
 
-    return sections
+    return picked
 
 
 def save_json_backup(sections: dict, config: dict) -> Path | None:
@@ -220,12 +220,13 @@ def save_json_backup(sections: dict, config: dict) -> Path | None:
         json_dir = BASE_DIR / json_dir
     json_dir.mkdir(parents=True, exist_ok=True)
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    now_cn = datetime.now(CN_TZ)
+    today = now_cn.strftime("%Y-%m-%d")
     path = json_dir / f"news-{today}.json"
 
     payload = {
         "date": today,
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": now_cn.isoformat(timespec="seconds"),
         "total": sum(len(v) for v in sections.values()),
         "sections": sections,
     }
@@ -240,7 +241,7 @@ def build_email(config: dict, sections: dict) -> tuple[str, str, str]:
     email_cfg = config.get("email", {})
     news_cfg = config.get("news", {})
 
-    today = datetime.now()
+    today = datetime.now(CN_TZ)
     date_str = f"{today.year}年{today.month}月{today.day}日"
 
     subject_tpl = email_cfg.get("subject_template") or "【每日新闻】{date} 今日热点速览"
