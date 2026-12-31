@@ -13,13 +13,15 @@ email_template.py — HTML 邮件模板生成（详解版）
 from __future__ import annotations
 
 import html
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from news_digest import brief_title, find_digest  # noqa: E402
+from news_digest import brief_title  # noqa: E402
+from news_body import _is_meta_line, _merge_fragments, _trim_tail_noise  # noqa: E402
 
 # 展示分组配色与图标：分组 -> (显示名, 副标题, 主色, emoji)
 SECTION_STYLE: Dict[str, tuple] = {
@@ -52,21 +54,53 @@ def _esc(text: str) -> str:
     return html.escape(str(text or ""), quote=True)
 
 
+def _clean_body(body: str, title: str = "") -> str:
+    """对正文再做一次清洗（兼容旧缓存里的脏正文），合并成干净段落。"""
+    body = (body or "").strip()
+    if not body:
+        return ""
+    body = _trim_tail_noise(body)
+    lines = [line.strip() for line in body.split("\n")
+             if line.strip() and not _is_meta_line(line.strip(), title)]
+    return _merge_fragments(lines, title=title).strip()
+
+
+def _excerpt(body: str, title: str = "", max_chars: int = 260) -> str:
+    """从正文提炼干净摘录：最多 260 字，尽量在句末收住，不逐行铺开。"""
+    clean = _clean_body(body, title)
+    if not clean:
+        return ""
+    flat = "".join(clean.split("\n"))
+    if len(flat) <= max_chars:
+        return flat
+    cut = flat[:max_chars]
+    for mark in ["。", "！", "？", "…", ". "]:
+        pos = cut.rfind(mark)
+        if pos >= max_chars * 0.55:
+            return cut[: pos + len(mark)].strip()
+    return cut.rstrip("，、,；; ") + "…"
+
+
 def _one_line(item: Dict[str, str], section_key: str = "") -> str:
-    """速览用的一句话：AI 生成优先，其次内置要点库，最后用标题兜底。"""
+    """速览用的一句话：AI 生成优先，其次正文首句，最后用标题兜底。"""
     dg = (item.get("ai_one_line") or "").strip()
     if dg:
         return dg
-    dg = find_digest(item.get("title", ""), section_key)
-    if dg and dg != item.get("title"):
-        return dg
+    clean = _clean_body(item.get("body", ""), item.get("title", ""))
+    flat = "".join(clean.split("\n"))
+    # 取第一句（最多 60 字），确保与标题对应，不再用关键词旧库串台
+    m = re.search(r"^(.{12,65}?[。！？!?…])", flat)
+    if m:
+        return m.group(1).strip()
+    if flat:
+        return flat[:60].rstrip("，、,；; ") + "…"
     return brief_title(item.get("title", ""))
 
 
 def _has_content(item: Dict[str, str]) -> bool:
     """这条新闻有没有值得展示的内容（AI 说明或原文）。"""
     return bool((item.get("ai_explain") or "").strip()
-                or (item.get("body") or "").strip())
+                or _clean_body(item.get("body", ""), item.get("title", "")))
 
 
 def _render_card(idx: int, item: Dict[str, str], color: str,
@@ -77,19 +111,45 @@ def _render_card(idx: int, item: Dict[str, str], color: str,
     source = _esc(item.get("source", ""))
     time_text = _esc(item.get("time", ""))
 
-    # 优先用 AI 生成的一句话；没有才回落到内置要点库
-    digest = (item.get("ai_one_line") or "").strip() \
-        or find_digest(item.get("title", ""), section_key)
-
     # 序号徽章
     if idx <= 3:
         badge_bg, badge_color = color, "#FFFFFF"
     else:
         badge_bg, badge_color = "#ECEFF1", "#607D8B"
 
-    # 正文区：优先用 AI 写的完整说明；其次用抓来的新闻原文；都没有才说明情况
+    # 正文区：优先用 AI 写的完整说明；AI 失败时用干净的原文摘录
     ai_explain = (item.get("ai_explain") or "").strip()
-    body = (item.get("body") or "").strip()
+    raw_body = (item.get("body") or "").strip()
+    excerpt = _excerpt(raw_body, item.get("title", "")) if not ai_explain else ""
+
+    # 要点条只在 AI 成功时出现，绝不用旧要点库，避免与标题串台
+    digest = (item.get("ai_one_line") or "").strip()
+    if not digest and ai_explain:
+        first = re.split(r"\|\||[。！？]", ai_explain, maxsplit=1)[0].strip()
+        digest = (first[:60] + "…") if len(first) > 60 else first
+    digest_html = ""
+    if digest:
+        digest_html = f'''
+              <!-- 一句话要点 -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                     style="margin-bottom:13px;">
+                <tr>
+                  <td style="background:#EEF2FA;border-radius:9px;padding:9px 12px;
+                             font-size:13px;line-height:1.7;color:#283593;
+                             font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Arial,sans-serif;">
+                    <span style="display:inline-block;background:#283593;color:#ffffff;
+                                 font-size:10.5px;font-weight:700;border-radius:5px;
+                                 padding:1px 7px;margin-right:7px;">要点</span>{_esc(digest)}
+                  </td>
+                </tr>
+              </table>'''
+
+    read_more = (
+        '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed #E3E9F0;'
+        'font-size:12.5px;">'
+        f'<a href="{url}" target="_blank" style="color:#3949AB;text-decoration:none;">'
+        '阅读完整报道 →</a></div>'
+    )
 
     if ai_explain:
         # AI 说明用 || 分段
@@ -104,41 +164,20 @@ def _render_card(idx: int, item: Dict[str, str], color: str,
         )
         blocks_html = (
             '<div style="margin-bottom:11px;font-size:11px;font-weight:700;'
-            'color:#8b93a5;letter-spacing:.5px;">📖 新闻说明</div>' + paras
+            'color:#8b93a5;letter-spacing:.5px;">📖 新闻说明</div>'
+            + paras + read_more
         )
-        if body:
-            blocks_html += (
-                '<div style="margin-top:14px;padding-top:12px;border-top:1px dashed #E3E9F0;'
-                'font-size:12.5px;line-height:1.8;color:#8b93a5;">'
-                f'原文出处：{_esc(source)}　'
-                f'<a href="{url}" target="_blank" style="color:#3949AB;text-decoration:none;">'
-                '阅读完整报道 →</a></div>'
-            )
-    elif body:
-        paras = "".join(
-            f'<p style="margin:0 0 10px 0;font-size:13.5px;line-height:1.85;color:#2b3140;'
-            f"font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Arial,sans-serif;\">"
-            f"{_esc(p)}</p>"
-            for p in body.split("\n") if p.strip()
-        )
+    elif excerpt:
         blocks_html = (
             '<div style="margin-bottom:11px;font-size:11px;font-weight:700;'
-            'color:#8b93a5;letter-spacing:.5px;">📄 新闻原文摘录</div>'
-            + paras
-            + '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed #E3E9F0;'
-            'font-size:12.5px;line-height:1.8;color:#8b93a5;">'
-            f'原文出处：{_esc(source)}　'
-            f'<a href="{url}" target="_blank" style="color:#3949AB;text-decoration:none;">'
-            '阅读完整报道 →</a></div>'
+            'color:#8b93a5;letter-spacing:.5px;">📄 原文摘录</div>'
+            f'<p style="margin:0;font-size:13.5px;line-height:1.85;color:#2b3140;'
+            f"font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Arial,sans-serif;\">"
+            f"{_esc(excerpt)}</p>"
+            + read_more
         )
     else:
-        blocks_html = (
-            '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed #E3E9F0;'
-            'font-size:12.5px;line-height:1.8;color:#8b93a5;">'
-            f'原文出处：{_esc(source)}　'
-            f'<a href="{url}" target="_blank" style="color:#3949AB;text-decoration:none;">'
-            '阅读完整报道 →</a></div>'
-        )
+        blocks_html = read_more
 
     meta = " · ".join(p for p in (source, time_text) if p)
 
@@ -169,21 +208,9 @@ def _render_card(idx: int, item: Dict[str, str], color: str,
                 </tr>
               </table>
 
-              <!-- 一句话要点 -->
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
-                     style="margin-bottom:13px;">
-                <tr>
-                  <td style="background:#EEF2FA;border-radius:9px;padding:9px 12px;
-                             font-size:13px;line-height:1.7;color:#283593;
-                             font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Arial,sans-serif;">
-                    <span style="display:inline-block;background:#283593;color:#ffffff;
-                                 font-size:10.5px;font-weight:700;border-radius:5px;
-                                 padding:1px 7px;margin-right:7px;">要点</span>{_esc(digest)}
-                  </td>
-                </tr>
-              </table>
+              {digest_html}
 
-              <!-- 新闻原文 -->
+              <!-- 新闻说明 / 原文摘录 -->
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                 {blocks_html}
               </table>
@@ -275,19 +302,17 @@ def build_email_html(
         build_section_html(key, items) for key, items in picked.items()
     )
 
-    # 要点速览：每条一句话（邮件用表格行，兼容性最好）
+    # 要点速览：每条一行，扫读用（邮件用表格行，兼容性最好）
     brief_rows = []
     for key, items in picked.items():
         for item in items:
             dg = _one_line(item, key)
-            bt = brief_title(item.get("title", ""))
             brief_rows.append(f'''
                     <tr>
-                      <td valign="top" width="18" style="font-size:12.5px;line-height:1.75;
-                                 color:#8b93a5;font-weight:700;padding:3px 0;">&bull;</td>
-                      <td style="font-size:12.5px;line-height:1.75;color:#1f2430;padding:3px 0;">
-                        <b>{_esc(bt)}</b><br>
-                        <span style="color:#5c6580;font-size:12px;">{_esc(dg)}</span>
+                      <td valign="top" width="18" style="font-size:12.5px;line-height:1.8;
+                                 color:#8b93a5;font-weight:700;padding:4px 0;">&bull;</td>
+                      <td style="font-size:12.5px;line-height:1.8;color:#1f2430;padding:4px 0;">
+                        {_esc(dg)}
                       </td>
                     </tr>''')
     brief_rows = "".join(brief_rows)
@@ -394,10 +419,7 @@ def build_email_text(
     for key, items in sections.items():
         for item in items[:SECTION_QUOTA.get(key, 5)]:
             n += 1
-            bt = brief_title(item.get("title", ""))
-            dg = _one_line(item, key)
-            lines.append(f"{n}. {bt}")
-            lines.append(f"   {dg}")
+            lines.append(f"{n}. {_one_line(item, key)}")
     lines.append("")
 
     for key, items in sections.items():
@@ -418,13 +440,11 @@ def build_email_text(
                 for p in ai_explain.replace("\n", "||").split("||"):
                     if p.strip():
                         lines.append(f"     {p.strip()}")
-                if body:
-                    lines.append(f"   原文出处：{item.get('source', '')}")
-            elif body:
-                lines.append("   【新闻原文摘录】")
-                for p in body.split("\n"):
-                    if p.strip():
-                        lines.append(f"     {p}")
+            else:
+                ex = _excerpt(body, item.get("title", ""))
+                if ex:
+                    lines.append("   【原文摘录】")
+                    lines.append(f"     {ex}")
 
             lines.append(f"   链接：{item.get('url', '')}")
             lines.append("")
