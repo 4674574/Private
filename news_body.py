@@ -44,7 +44,7 @@ HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9",
 }
 
-MAX_CHARS = 1200          # 单条正文最多保留多少字
+MAX_CHARS = 900           # 单条正文最多保留多少字
 MIN_CHARS = 40            # 少于这个字数视为没抓到
 
 # 需要从正文里剔除的噪声行
@@ -72,7 +72,38 @@ NOISE_PATTERNS = [
     r"^来源：\S+$",
     r"^发布于$", r"^问AI$", r"^关注$", r"^收藏$", r"^分享$",
     r"^\S{2,6}官方账号$", r"^\S{2,8}(报|日报|晚报|新闻|网|社)$",
+    # 常见元数据 / 推荐尾巴
+    r"^未经正式授权严禁转载",
+    r"^[\u4e00-\u9fa5A-Za-z0-9]{0,20}(记者|通讯员|报道|实习)[:：\s]",
+    r"^[\u4e00-\u9fa5·\s]{1,12}\s+\d{4}[-/年]\d{1,2}[-/月]\d{1,2}",
+    r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s*\d{1,2}:\d{2}",
+    r"^(详情|要闻速递|权威辟谣|权威科普|我想提问|推荐阅读|延伸阅读|热搜榜)$",
+    r"^\d+(\.\d+)?[kK万]?$",
+    r"^\d+(分钟|小时|天)前$",
 ]
+
+# 句首出现的短署名 / 日期 / 时间 / 栏目名 / 站点名（句中出现则可能是正文，不删）
+SIGNATURE_PATTERNS = [
+    r"^\d{4}-\d{2}-\d{2}$",
+    r"^\d{1,2}:\d{2}(:\d{2})?$",
+    r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?$",
+    r"^[\u4e00-\u9fa5·\s]{2,16}$",
+    r"^[A-Za-z][A-Za-z0-9_.\- ]{1,24}$",
+    r"^\S{2,12}(网|报|社|频道|客户端)$",
+]
+
+# 正文开头常见的电头，剥离后保留后面的正文
+DATELINE_PREFIX = re.compile(
+    r"^(?:红网时刻新闻|红网时刻)?\s*\d{1,2}月\d{1,2}日\s*\S{0,8}讯\s*"
+    r"(?:（[^）]{0,60}）|\([^)]{0,60}\))?\s*"
+)
+# 混入正文的记者署名
+INLINE_BYLINE = re.compile(
+    r"红网时刻新闻\s*记者\s*[^\s。]{1,12}\s*[\u4e00-\u9fa5]{0,6}报道\s*"
+)
+PRIVATE_USE = re.compile(r"[\ue000-\uf8ff]")
+
+SENTENCE_END = re.compile(r"[。！？!?…\"”』」]$")
 
 
 # ============================================================
@@ -164,7 +195,97 @@ def _trim_tail_noise(text: str) -> str:
     return kept or text
 
 
-def _clean_text(raw: str) -> str:
+def _strip_dateline(s: str) -> str:
+    """剥掉私用区图标尾部、电头与记者署名，保留后面的正文。"""
+    pos = PRIVATE_USE.search(s)
+    if pos:                             # 图标之后全是按钮/推荐位
+        s = s[:pos.start()]
+    s = re.sub(r"\s*详情\s*$", "", s.strip())
+    s = DATELINE_PREFIX.sub("", s).strip()
+    s = INLINE_BYLINE.sub("", s).strip()
+    return s
+
+
+def _is_meta_line(s: str, title: str = "") -> bool:
+    """判断单行是否为明确的元数据/噪声（不误删长段正文）。"""
+    if not s:
+        return True
+    if title and s == title:
+        return True
+    if not re.search(r"[\u4e00-\u9fa5A-Za-z0-9]", s):
+        return True
+    s = _strip_dateline(s)
+    if not s:
+        return True
+    if len(s) <= 80 and any(re.search(p, s) for p in NOISE_PATTERNS):
+        return True
+    return False
+
+
+def _merge_fragments(lines: List[str], title: str = "") -> str:
+    """
+    把被 <p>/<br> 拆碎的行拼回完整句子与段落。
+
+    中文资讯站（量子位、21财经、新京报等）常把加粗词、作者、日期各占一行，
+    直接逐行渲染会非常乱；这里先去元数据，再按句末标点合并成自然段。
+    """
+    buf = ""
+    sentences: List[str] = []
+
+    def flush() -> None:
+        nonlocal buf
+        s = buf.strip()
+        if s:
+            sentences.append(s)
+        buf = ""
+
+    for raw in lines:
+        s = _strip_dateline(raw.strip())
+        if _is_meta_line(s, title):
+            continue
+        # 句首的短署名 / 栏目名 / 日期 / 时间才丢；句中出现的短行可能是正文（如「工业和信息化部」）
+        if not buf and any(re.fullmatch(p, s) for p in SIGNATURE_PATTERNS):
+            continue
+        # 网页重复导语：当前行以未完结的 buf 开头，用更完整的当前行替换
+        if buf and not SENTENCE_END.search(buf) and len(buf) >= 20 and s.startswith(buf[:30]):
+            buf = s
+            if SENTENCE_END.search(s):
+                flush()
+            continue
+        if not buf:
+            buf = s
+        elif re.search(r"[A-Za-z0-9]$", buf) and re.match(r"[A-Za-z0-9]", s):
+            buf += " " + s
+        else:
+            buf += s
+        if SENTENCE_END.search(s):
+            flush()
+    flush()
+
+    # 丢掉合并后仍孤立存在的极短片段，并去掉网页里常见的重复首句
+    out: List[str] = []
+    for s in sentences:
+        if len(s) <= 14 and not SENTENCE_END.search(s):
+            continue
+        if out and (s == out[-1] or (len(s) >= 30 and s[:30] == out[-1][:30])):
+            continue
+        out.append(s)
+
+    paras: List[str] = []
+    cur: List[str] = []
+    n_chars = 0
+    for s in out:
+        cur.append(s)
+        n_chars += len(s)
+        if n_chars >= 160 or len(cur) >= 3:
+            paras.append("".join(cur))
+            cur, n_chars = [], 0
+    if cur:
+        paras.append("".join(cur))
+    return "\n".join(paras)
+
+
+def _clean_text(raw: str, title: str = "") -> str:
     """把粗糙的正文清洗成干净段落，并截断长度。"""
     if not raw:
         return ""
@@ -186,14 +307,12 @@ def _clean_text(raw: str) -> str:
         s = re.sub(r"\s+", " ", s)
         if not s or len(s) <= 2:
             continue
-        if any(re.search(p, s) for p in NOISE_PATTERNS):
-            continue
         lines.append(s)
 
-    body = "\n".join(lines).strip()
-
     # 截掉搜索建议词尾巴：百度热搜页正文后面常跟一串相关搜索
-    body = _trim_tail_noise(body)
+    body = _trim_tail_noise("\n".join(lines).strip())
+    # 去元数据 + 合并碎行成自然段落
+    body = _merge_fragments(body.split("\n"), title=title)
 
     if len(body) > MAX_CHARS:
         # 尽量在句号处截断，读起来完整
