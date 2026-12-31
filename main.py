@@ -41,6 +41,7 @@ from news_sources import (  # noqa: E402
     fetch_bodies_concurrent,
     load_recent_titles,
     select_candidates,
+    within_days,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -185,8 +186,18 @@ def collect_news(config: dict) -> dict:
     if not bool(detail_cfg.get("keep_without_body", False)):
         picked = {k: [it for it in v if it.get("body")] for k, v in picked.items()}
         picked = {k: v for k, v in picked.items() if v}
+
+    # 时效闸门：剔除首页混入的旧闻（本地站链接常不带日期，靠正文开头日期识别）
+    max_age_days = int(news_cfg.get("max_age_days", 3))
+    stale = [it.get("title", "")[:36] for it in flat if not within_days(it, max_age_days)]
+    if stale:
+        logger.info("  剔除旧闻 %d 条（超过 %d 天）: %s", len(stale), max_age_days, " / ".join(stale))
+        picked = {k: [it for it in v if within_days(it, max_age_days)]
+                  for k, v in picked.items()}
+        picked = {k: v for k, v in picked.items() if v}
+
     kept = sum(len(v) for v in picked.values())
-    logger.info("  最终保留 %d 条（无正文的已剔除）", kept)
+    logger.info("  最终保留 %d 条（无正文/旧闻已剔除）", kept)
     if not kept:
         return {}
 
