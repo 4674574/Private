@@ -369,3 +369,52 @@ def deduplicate_sections(sections: Dict[str, List[Dict[str, str]]]) -> Dict[str,
     """组内 + 全局去重（沿用 news_fetcher 的指纹逻辑）。"""
     step1 = {k: deduplicate(v) for k, v in sections.items()}
     return deduplicate_across_sections(step1, priority=SOURCE_PRIORITY)
+
+
+# ------------------------------------------------------------
+#  时效闸门：本地站/首页链接常不带日期，靠正文开头的发稿日期识别旧闻
+# ------------------------------------------------------------
+_BODY_DATE = re.compile(r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_OLD_YEAR = re.compile(r"(20\d{2})\s*年")
+FRESH_SIGNALS = ("今年", "近日", "日前", "今天", "昨日", "本周", "最新",
+                 "截至目前", "两会期间", "近年来", "当前")
+
+
+def infer_publish_date(item: Dict[str, str]) -> date | None:
+    """从 URL 或正文开头推断发稿日期；推断不出返回 None。"""
+    today = datetime.now(CN_TZ).date()
+    d = _url_date(item.get("url", ""))
+    if d:
+        return d
+    head = (item.get("body") or "")[:220]
+    m = _BODY_DATE.search(head)
+    if m:
+        year = int(m.group(1)) if m.group(1) else today.year
+        try:
+            d = date(year, int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+        # 只写「X月X日」时，若算出来在未来，说明是去年的稿子
+        if d > today + timedelta(days=1):
+            try:
+                d = date(year - 1, d.month, d.day)
+            except ValueError:
+                return None
+        return d
+    return None
+
+
+def within_days(item: Dict[str, str], max_age_days: int = 3) -> bool:
+    """判断一条新闻是否在时效窗口内（默认 3 天），用于剔除首页混入的旧闻。"""
+    today = datetime.now(CN_TZ).date()
+    d = infer_publish_date(item)
+    if d:
+        age = (today - d).days
+        return -1 <= age <= max_age_days
+    # 没有明确月日时，只在开头出现明显旧年份（早于去年）且无时效词时判旧
+    head = (item.get("body") or "")[:300]
+    if not any(s in head for s in FRESH_SIGNALS):
+        for m in _OLD_YEAR.finditer(head):
+            if int(m.group(1)) <= today.year - 2:
+                return False
+    return True
